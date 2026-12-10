@@ -10,6 +10,35 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script>
+    window.__OPENCV_LOADED_EARLY__ = false;
+    window.__OPENCV_ERROR_EARLY__ = false;
+    function onOpenCvReady() {
+      window.__OPENCV_LOADED_EARLY__ = true;
+      if (window.APP_STATE && window.APP_STATE.scanner) {
+        if (window.cv && typeof cv.Mat === 'function') {
+          window.APP_STATE.scanner.opencvReady = true;
+          if (typeof updateCvBadge === 'function') updateCvBadge(true);
+        } else if (window.cv) {
+          cv['onRuntimeInitialized'] = function () {
+            window.APP_STATE.scanner.opencvReady = true;
+            if (typeof updateCvBadge === 'function') updateCvBadge(true);
+          };
+        }
+      }
+    }
+    function onOpenCvError() {
+      window.__OPENCV_ERROR_EARLY__ = true;
+      if (window.APP_STATE && window.APP_STATE.scanner) {
+        window.APP_STATE.scanner.opencvReady = false;
+      }
+      const badge = document.getElementById('cvEngineBadge');
+      if (badge) {
+        badge.className = 'badge badge-cyan';
+        badge.textContent = 'Engine: Pure-JS Homography';
+      }
+    }
+  </script>
   <script async src="https://docs.opencv.org/4.9.0/opencv.js" onload="onOpenCvReady()" onerror="onOpenCvError()"></script>
 
   <style>
@@ -1703,12 +1732,16 @@
               <div id="stagePanelCamera">
                 <div class="scanner-stage">
                   <video id="scannerVideo" autoplay playsinline muted></video>
+                  <canvas id="liveViewfinderOverlay" style="position:absolute; inset:0; width:100%; height:100%; pointer-events:none;"></canvas>
                   <div id="cameraViewfinder" class="viewfinder-overlay">
                     <span class="vf-corner vf-tl"></span>
                     <span class="vf-corner vf-tr"></span>
                     <span class="vf-corner vf-bl"></span>
                     <span class="vf-corner vf-br"></span>
                     <div class="scan-laser-line"></div>
+                    <div id="liveAutoLockBanner" style="position:absolute; top:12px; left:50%; transform:translateX(-50%); background:rgba(7,13,31,0.85); color:#22d3ee; padding:5px 14px; border-radius:999px; font-size:0.74rem; font-weight:700; border:1px solid rgba(34,211,238,0.45); white-space:nowrap;">
+                      🔍 Mencari bingkai & kisi jawaban LJK...
+                    </div>
                   </div>
                   <div id="cameraFallbackNotice" class="hidden" style="padding:24px; text-align:center; color:#e2e8f0; max-width:380px;">
                     <div style="font-size:2rem; margin-bottom:8px;">📷</div>
@@ -2092,12 +2125,15 @@
       scanner: {
         stream: null,
         facingMode: 'environment',
-        opencvReady: false,
+        opencvReady: Boolean(window.__OPENCV_LOADED_EARLY__),
         stageTab: 'camera',
         showRoiOverlay: true,
         hasImage: false,
         corners: null, // [{x,y}, {x,y}, {x,y}, {x,y}] normalized 0..1 on sourceCanvas
         dragCornerIdx: -1,
+        liveLoopTimer: null,
+        liveStableFrames: 0,
+        lastCalibrationMeta: null,
         examKeys: [],
         examRubriks: [],
         scoringConfig: null,
@@ -3633,6 +3669,7 @@
     const WARP_H = 1414;
 
     function onOpenCvReady() {
+      window.__OPENCV_LOADED_EARLY__ = true;
       if (window.cv && typeof cv.Mat === 'function') {
         APP_STATE.scanner.opencvReady = true;
         updateCvBadge(true);
@@ -3645,6 +3682,7 @@
     }
 
     function onOpenCvError() {
+      window.__OPENCV_ERROR_EARLY__ = true;
       APP_STATE.scanner.opencvReady = false;
       const badge = document.getElementById('cvEngineBadge');
       if (badge) {
@@ -3801,6 +3839,7 @@
         vf.classList.remove('hidden');
         fallback.classList.add('hidden');
         setPipelineStep(1, 'active');
+        startLiveViewfinderAutoDetect();
       } catch (err) {
         video.classList.add('hidden');
         vf.classList.add('hidden');
@@ -3811,10 +3850,81 @@
     }
 
     function stopScannerCamera() {
+      if (APP_STATE.scanner.liveLoopTimer) {
+        clearInterval(APP_STATE.scanner.liveLoopTimer);
+        APP_STATE.scanner.liveLoopTimer = null;
+      }
       if (APP_STATE.scanner.stream) {
         APP_STATE.scanner.stream.getTracks().forEach(track => track.stop());
         APP_STATE.scanner.stream = null;
       }
+    }
+
+    /**
+     * Real-Time Live Viewfinder Auto-Detect Loop:
+     * Mendeteksi kertas & kisi jawaban secara langsung pada kamera dan menampilkan poligon pengunci hijau.
+     */
+    function startLiveViewfinderAutoDetect() {
+      if (APP_STATE.scanner.liveLoopTimer) {
+        clearInterval(APP_STATE.scanner.liveLoopTimer);
+      }
+
+      const probeCanvas = document.createElement('canvas');
+      APP_STATE.scanner.liveLoopTimer = setInterval(() => {
+        if (APP_STATE.currentView !== 'scanner' || APP_STATE.scanner.stageTab !== 'camera') return;
+        const video = document.getElementById('scannerVideo');
+        const overlay = document.getElementById('liveViewfinderOverlay');
+        const banner = document.getElementById('liveAutoLockBanner');
+        if (!video || !overlay || !video.videoWidth || !video.videoHeight) return;
+
+        overlay.width = video.clientWidth || video.videoWidth;
+        overlay.height = video.clientHeight || video.videoHeight;
+        const octx = overlay.getContext('2d');
+        octx.clearRect(0, 0, overlay.width, overlay.height);
+
+        // Downscale frame untuk deteksi cepat (< 15ms)
+        const pw = 360;
+        const ph = Math.round((video.videoHeight / video.videoWidth) * pw);
+        probeCanvas.width = pw;
+        probeCanvas.height = ph;
+        const pctx = probeCanvas.getContext('2d');
+        pctx.drawImage(video, 0, 0, pw, ph);
+        const probeImg = pctx.getImageData(0, 0, pw, ph);
+
+        const detected = detectPaperAndGridCorners(probeImg);
+        if (detected && detected.confidence >= 0.72) {
+          APP_STATE.scanner.liveStableFrames++;
+          const pts = detected.corners.map(c => ({
+            x: c.x * overlay.width,
+            y: c.y * overlay.height
+          }));
+
+          octx.strokeStyle = '#10b981';
+          octx.fillStyle = 'rgba(16, 185, 129, 0.14)';
+          octx.lineWidth = 3;
+          octx.beginPath();
+          octx.moveTo(pts[0].x, pts[0].y);
+          octx.lineTo(pts[1].x, pts[1].y);
+          octx.lineTo(pts[2].x, pts[2].y);
+          octx.lineTo(pts[3].x, pts[3].y);
+          octx.closePath();
+          octx.fill();
+          octx.stroke();
+
+          if (banner) {
+            banner.style.color = '#34d399';
+            banner.style.borderColor = 'rgba(16, 185, 129, 0.7)';
+            banner.textContent = `✓ LJK BOASH Terkunci (${detected.method}) — Siap Pindai`;
+          }
+        } else {
+          APP_STATE.scanner.liveStableFrames = 0;
+          if (banner) {
+            banner.style.color = '#22d3ee';
+            banner.style.borderColor = 'rgba(34, 211, 238, 0.45)';
+            banner.textContent = '🔍 Arahkan kamera hingga seluruh tepi LJK terlihat...';
+          }
+        }
+      }, 360);
     }
 
     async function switchScannerCamera() {
@@ -3938,10 +4048,12 @@
         setPipelineStep(3, 'done');
         await sleep(25);
 
-        // Tahap 4: Preprocessing & Pembacaan ROI NetFillRatio
+        // Tahap 4: Preprocessing, Auto-Kalibrasi Pergeseran Mikro Berbasis Jawaban Siswa & Pembacaan ROI
         setPipelineStep(4, 'active');
         const binaryMask = buildAdaptiveBinaryMask(APP_STATE.scanner.cleanWarpedImageData);
-        const detected = await extractAllBoashRois(binaryMask, warpedCanvas);
+        const microOffset = autoCalibrateGridFromStudentMarks(binaryMask);
+        APP_STATE.scanner.lastCalibrationMeta = microOffset;
+        const detected = await extractAllBoashRois(binaryMask, warpedCanvas, microOffset);
         APP_STATE.scanner.detectedItems = detected;
         recalculateScannerScores();
         setPipelineStep(4, 'done');
@@ -3976,11 +4088,12 @@
     }
 
     /**
-     * Deteksi 4 sudut batas kertas LJK menggunakan OpenCV.js
-     * Mendukung foto kamera miring maupun scan dokumen penuh (full-page A4/F4)
+     * Auto-Detect Kertas & Kisi Jawaban LJK SMP BOASH:
+     * 1. Mencari kontur kertas penuh (Full-Page Quad) atau
+     * 2. Mencari kontur kisi tabel jawaban utama (x: 0.078..0.912, y: 0.348..0.955)
+     *    lalu memproyeksikan balik secara homografis ke 4 sudut kertas penuh!
      */
-    function detectPaperCornersFromRaw() {
-      const raw = APP_STATE.scanner.rawSourceImageData;
+    function detectPaperAndGridCorners(raw) {
       const w = raw.width;
       const h = raw.height;
       const fullPageCorners = [
@@ -3991,43 +4104,44 @@
       ];
 
       if (!(window.cv && typeof cv.Mat === 'function')) {
-        return fullPageCorners;
+        return { corners: fullPageCorners, confidence: 0.5, method: 'Full-Frame' };
       }
 
-      let src = null, gray = null, blurred = null, edged = null, contours = null, hierarchy = null;
+      let src = null, gray = null, blurred = null, thresh = null, contours = null, hierarchy = null;
       try {
         src = cv.matFromImageData(raw);
         gray = new cv.Mat();
         blurred = new cv.Mat();
-        edged = new cv.Mat();
+        thresh = new cv.Mat();
 
         cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
         cv.GaussianBlur(gray, blurred, new cv.Size(5, 5), 0);
-        cv.Canny(blurred, edged, 50, 150);
+        cv.adaptiveThreshold(blurred, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, 25, 10);
 
         const kernel = cv.Mat.ones(3, 3, cv.CV_8U);
-        cv.dilate(edged, edged, kernel);
+        cv.morphologyEx(thresh, thresh, cv.MORPH_CLOSE, kernel);
         kernel.delete();
 
         contours = new cv.MatVector();
         hierarchy = new cv.Mat();
-        cv.findContours(edged, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+        cv.findContours(thresh, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
 
         const imgArea = w * h;
-        let bestArea = 0;
-        let bestQuad = null;
+        let bestPageQuad = null;
+        let bestPageArea = 0;
+        let bestGridQuad = null;
+        let bestGridArea = 0;
 
         for (let i = 0; i < contours.size(); i++) {
           const cnt = contours.get(i);
           const area = cv.contourArea(cnt);
-          // Hanya ambil kontur luar lembar kertas penuh (> 58% luas frame) agar tidak salah mengunci kotak dalam LJK
-          if (area < imgArea * 0.58 || area > imgArea * 0.985) continue;
+          if (area < imgArea * 0.22 || area > imgArea * 0.99) continue;
 
           const peri = cv.arcLength(cnt, true);
           const approx = new cv.Mat();
-          cv.approxPolyDP(cnt, approx, 0.025 * peri, true);
+          cv.approxPolyDP(cnt, approx, 0.022 * peri, true);
 
-          if (approx.rows === 4 && area > bestArea) {
+          if (approx.rows === 4 && cv.isContourConvex(approx)) {
             const pts = [];
             for (let r = 0; r < 4; r++) {
               pts.push({
@@ -4039,25 +4153,116 @@
             const quadW = Math.hypot((ordered[1].x - ordered[0].x) * w, (ordered[1].y - ordered[0].y) * h);
             const quadH = Math.hypot((ordered[3].x - ordered[0].x) * w, (ordered[3].y - ordered[0].y) * h);
             const aspect = quadH / Math.max(1, quadW);
-            if (aspect >= 1.15 && aspect <= 1.70) {
-              bestArea = area;
-              bestQuad = ordered;
+
+            // Kandidat A: Kontur halaman kertas penuh (rasio tinggi/lebar ~1.25 - 1.65)
+            if (area >= imgArea * 0.52 && aspect >= 1.18 && aspect <= 1.68 && area > bestPageArea) {
+              bestPageArea = area;
+              bestPageQuad = ordered;
+            }
+
+            // Kandidat B: Kontur blok tabel jawaban utama (rasio tinggi/lebar ~0.95 - 1.25)
+            if (area >= imgArea * 0.25 && area <= imgArea * 0.72 && aspect >= 0.92 && aspect <= 1.25 && area > bestGridArea) {
+              bestGridArea = area;
+              bestGridQuad = ordered;
             }
           }
           approx.delete();
         }
 
-        return bestQuad || fullPageCorners;
+        if (bestPageQuad) {
+          return { corners: bestPageQuad, confidence: 0.94, method: 'Deteksi Tepi Kertas' };
+        }
+
+        // Jika kisi jawaban utama (4 kolom + esai) terdeteksi, proyeksikan balik ke 4 sudut kertas penuh
+        if (bestGridQuad) {
+          const canonicalGridPts = [
+            { x: 0.078, y: 0.348 },
+            { x: 0.912, y: 0.348 },
+            { x: 0.912, y: 0.955 },
+            { x: 0.078, y: 0.955 }
+          ];
+          const H = computeHomographyMatrix(canonicalGridPts, bestGridQuad);
+          const projectedPaper = fullPageCorners.map(pt => {
+            const denom = H[6] * pt.x + H[7] * pt.y + 1;
+            return {
+              x: Math.min(1, Math.max(0, (H[0] * pt.x + H[1] * pt.y + H[2]) / denom)),
+              y: Math.min(1, Math.max(0, (H[3] * pt.x + H[4] * pt.y + H[5]) / denom))
+            };
+          });
+          return { corners: projectedPaper, confidence: 0.88, method: 'Deteksi Kisi Jawaban' };
+        }
+
+        return { corners: fullPageCorners, confidence: 0.55, method: 'Full-Frame Default' };
       } catch (e) {
-        return fullPageCorners;
+        return { corners: fullPageCorners, confidence: 0.5, method: 'Fallback' };
       } finally {
         if (src) src.delete();
         if (gray) gray.delete();
         if (blurred) blurred.delete();
-        if (edged) edged.delete();
+        if (thresh) thresh.delete();
         if (contours) contours.delete();
         if (hierarchy) hierarchy.delete();
       }
+    }
+
+    function detectPaperCornersFromRaw() {
+      const result = detectPaperAndGridCorners(APP_STATE.scanner.rawSourceImageData);
+      return result.corners;
+    }
+
+    /**
+     * Self-Calibrating Micro-Alignment Berbasis Jawaban Siswa:
+     * Menggeser kisi ROI secara mikro (dx: -2.4%..+2.4%, dy: -2.0%..+2.0%) untuk mencari
+     * posisi dengan kontras tanda silang (X) siswa tertinggi sehingga pembacaan tetap presisi
+     * walaupun margin fotokopi/cetakan sedikit bergeser.
+     */
+    function autoCalibrateGridFromStudentMarks(binaryMask) {
+      const baseLayout = buildBoashTemplateLayout().filter(
+        it => it.jenisSoal === 'PG_TUNGGAL' || it.jenisSoal === 'PG_KOMPLEKS' || it.jenisSoal === 'BENAR_SALAH'
+      );
+
+      let bestDx = 0;
+      let bestDy = 0;
+      let bestScore = -1;
+
+      for (let dy = -0.020; dy <= 0.0201; dy += 0.004) {
+        for (let dx = -0.024; dx <= 0.0241; dx += 0.004) {
+          let totalContrast = 0;
+
+          for (let i = 0; i < baseLayout.length; i++) {
+            const boxes = baseLayout[i].boxes;
+            const fills = new Array(boxes.length);
+            for (let b = 0; b < boxes.length; b++) {
+              const r = boxes[b].rect;
+              fills[b] = computeBoxNetFillRatio(binaryMask, {
+                x: r.x + dx,
+                y: r.y + dy,
+                w: r.w,
+                h: r.h
+              });
+            }
+            fills.sort((a, b) => b - a);
+            const peak = fills[0] || 0;
+            const baseline = fills.length >= 3 ? fills[2] : (fills[1] || 0);
+            const contrast = peak - baseline;
+            if (contrast > 0.05 && peak >= 0.12) {
+              totalContrast += contrast;
+            }
+          }
+
+          // Sedikit preferensi ke pusat (0,0) jika skor kontras imbang
+          const centerBonus = 1 - (Math.hypot(dx, dy) * 2.5);
+          const weightedScore = totalContrast * Math.max(0.85, centerBonus);
+
+          if (weightedScore > bestScore) {
+            bestScore = weightedScore;
+            bestDx = Number(dx.toFixed(4));
+            bestDy = Number(dy.toFixed(4));
+          }
+        }
+      }
+
+      return { dx: bestDx, dy: bestDy, signalScore: Number(bestScore.toFixed(3)) };
     }
 
     function orderQuadPoints(pts) {
@@ -4440,8 +4645,21 @@
       ];
     }
 
-    async function extractAllBoashRois(binaryMask, warpedCanvas) {
-      const templateRois = buildBoashTemplateLayout();
+    async function extractAllBoashRois(binaryMask, warpedCanvas, microOffset = { dx: 0, dy: 0 }) {
+      const dx = Number(microOffset.dx) || 0;
+      const dy = Number(microOffset.dy) || 0;
+      const templateRois = buildBoashTemplateLayout().map(item => ({
+        ...item,
+        boxes: item.boxes.map(b => ({
+          ...b,
+          rect: {
+            x: Math.min(0.98, Math.max(0.01, b.rect.x + dx)),
+            y: Math.min(0.98, Math.max(0.01, b.rect.y + dy)),
+            w: b.rect.w,
+            h: b.rect.h
+          }
+        }))
+      }));
       const keyMap = {};
       APP_STATE.scanner.examKeys.forEach(k => { keyMap[Number(k.NomorSoal)] = k; });
 
